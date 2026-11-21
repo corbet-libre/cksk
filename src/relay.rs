@@ -84,12 +84,14 @@ pub struct Shared {
 }
 
 fn publish(state: &State, shared: &Shared) {
+    crate::system::relay_feed_live(state.live());
     *shared.data.lock().unwrap() = state.endpoints();
     shared.version.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Starts the feed on its own thread (a single-threaded async runtime inside).
 pub fn spawn(cfg: RelayConfig, shared: Arc<Shared>) {
+    crate::system::relay_feed_configured();
     std::thread::spawn(move || {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -173,6 +175,11 @@ fn handle(st: &mut State, shared: &Shared, topic: &str, payload: &[u8]) {
     let Some((screen, what)) = rest.split_once('/') else {
         return;
     };
+    // The box's system feed (network and pool rows of srv, the old host feed's schema), not a tile: the topic's last segment starts with `_`.
+    if screen == "srv" && what == "_system" {
+        crate::system::relay_feed_document(&v);
+        return;
+    }
     if what == "_layout" {
         let tiles = v["tiles"]
             .as_array()

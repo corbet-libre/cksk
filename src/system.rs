@@ -24,7 +24,7 @@ pub struct GpuInfo {
 }
 
 /// One network interface as the host collector saw it (rates already per second).
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 pub struct NetIf {
     pub iface: String,
     pub rx_bps: f64,
@@ -42,7 +42,7 @@ fn net_up() -> String {
 }
 
 /// One pool, aggregated by the host collector (cksk never maps disks itself).
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 pub struct PoolHealth {
     pub name: String,
     /// e.g. ONLINE / DEGRADED / FAULTED / UNKNOWN (collector degrades gracefully).
@@ -66,11 +66,86 @@ struct HostFeedFile {
 /// Refresh the cached host rows. A failed read keeps the previous rows; their age
 /// keeps growing from the last good read instead of flapping to pending and back.
 fn refresh_feed(feed: &mut FeedState) {
+    // With the observability relay configured it is the ONLY source (the document `internal/srv/_system`, published by the box); liveness is the relay's own
+    // `_online`, never the document's age: the box publishes it only when it changes.
+    if let Some(rows) = relay_rows(&RELAY.lock().unwrap()) {
+        match rows {
+            RelayRows::Rows(net, pools) => {
+                feed.net = net;
+                feed.pools = pools;
+                feed.unreachable = false;
+            }
+            RelayRows::Pending => {
+                feed.net.clear();
+                feed.pools.clear();
+                feed.unreachable = false;
+            }
+            RelayRows::Unreachable => {
+                feed.net.clear();
+                feed.pools.clear();
+                feed.unreachable = true;
+            }
+        }
+        feed.last_ok = None; // no "feed Ns" label: the relay's liveness is the freshness
+        return;
+    }
     if let Some((net, pools)) = read_host_feed(feed.path.as_deref()) {
         feed.net = net;
         feed.pools = pools;
         feed.last_ok = Some(Instant::now());
     }
+}
+
+/// The host rows as the relay delivered them. `configured` once a relay is in use; `live` mirrors the relay's `_online` rule (connected and a recent
+/// `online` message), recomputed by the relay thread every second.
+struct RelayFeed {
+    configured: bool,
+    live: bool,
+    doc: Option<(Vec<NetIf>, Vec<PoolHealth>)>,
+}
+
+static RELAY: std::sync::Mutex<RelayFeed> = std::sync::Mutex::new(RelayFeed {
+    configured: false,
+    live: false,
+    doc: None,
+});
+
+#[derive(Debug, PartialEq)]
+enum RelayRows {
+    Rows(Vec<NetIf>, Vec<PoolHealth>),
+    /// Live, but no document yet: pending placeholders.
+    Pending,
+    /// Not live: never the last numbers.
+    Unreachable,
+}
+
+fn relay_rows(r: &RelayFeed) -> Option<RelayRows> {
+    if !r.configured {
+        return None;
+    }
+    Some(match (&r.doc, r.live) {
+        (_, false) => RelayRows::Unreachable,
+        (Some((net, pools)), true) => RelayRows::Rows(net.clone(), pools.clone()),
+        (None, true) => RelayRows::Pending,
+    })
+}
+
+/// Called by the relay thread: a relay is in use.
+pub fn relay_feed_configured() {
+    RELAY.lock().unwrap().configured = true;
+}
+
+/// Called by the relay thread: whether the relay is live right now.
+pub fn relay_feed_live(live: bool) {
+    RELAY.lock().unwrap().live = live;
+}
+
+/// Called by the relay thread with the document `internal/srv/_system` (the old host feed's schema).
+pub fn relay_feed_document(payload: &serde_json::Value) {
+    let net: Vec<NetIf> = serde_json::from_value(payload["net"].clone()).unwrap_or_default();
+    let pools: Vec<PoolHealth> =
+        serde_json::from_value(payload["pools"].clone()).unwrap_or_default();
+    RELAY.lock().unwrap().doc = Some((net, pools));
 }
 
 /// Read the host feed if configured. Never fails the board: missing file, bad JSON
@@ -115,6 +190,8 @@ pub struct SysSnapshot {
     pub pools: Vec<PoolHealth>,
     /// Seconds since the host feed was written, if a feed was ever read.
     pub feed_age_secs: Option<u64>,
+    /// The rows come from the observability relay and the relay is not live: the board says so instead of showing old numbers.
+    pub feed_unreachable: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -344,6 +421,7 @@ struct FeedState {
     net: Vec<NetIf>,
     pools: Vec<PoolHealth>,
     last_ok: Option<Instant>,
+    unreachable: bool,
 }
 
 impl Hist {
@@ -421,6 +499,7 @@ fn read_snapshot(prev: &mut CpuPrev, hist: &mut Hist, feed: &mut FeedState) -> S
         net: feed.net.clone(),
         pools: feed.pools.clone(),
         feed_age_secs: feed.last_ok.map(|t| t.elapsed().as_secs()),
+        feed_unreachable: feed.unreachable,
     }
 }
 
@@ -857,7 +936,11 @@ fn net_row(cx: &mut Cx, row: layout::Rect) {
         layout::line(
             pm,
             &fonts.sans,
-            "network: waiting for host feed",
+            if sys.feed_unreachable {
+                "network: observability unreachable"
+            } else {
+                "network: waiting for host feed"
+            },
             blocks[0],
             layout::mid_baseline(&fonts.sans, mid, BODY.size, 'H'),
             BODY,
@@ -937,7 +1020,11 @@ fn pools_row(cx: &mut Cx, row: layout::Rect) {
         layout::line(
             pm,
             &fonts.sans,
-            "pools: waiting for host feed",
+            if sys.feed_unreachable {
+                "pools: observability unreachable"
+            } else {
+                "pools: waiting for host feed"
+            },
             layout::Rect {
                 x: inner.x + gutter,
                 w: inner.w - gutter,
@@ -1023,5 +1110,68 @@ fn pools_row(cx: &mut Cx, row: layout::Rect) {
             SMALL,
             chrome::MUTED,
         );
+    }
+}
+
+#[cfg(test)]
+mod relay_feed_tests {
+    use super::*;
+
+    fn feed(configured: bool, live: bool, doc: bool) -> RelayFeed {
+        RelayFeed {
+            configured,
+            live,
+            doc: doc.then(|| {
+                (
+                    vec![NetIf {
+                        iface: "bond0".into(),
+                        ..Default::default()
+                    }],
+                    Vec::new(),
+                )
+            }),
+        }
+    }
+
+    #[test]
+    fn without_a_relay_the_file_decides() {
+        assert_eq!(relay_rows(&feed(false, true, true)), None);
+    }
+
+    #[test]
+    fn a_lost_relay_shows_unreachable_never_the_last_rows() {
+        assert_eq!(
+            relay_rows(&feed(true, false, true)),
+            Some(RelayRows::Unreachable)
+        );
+        assert_eq!(
+            relay_rows(&feed(true, false, false)),
+            Some(RelayRows::Unreachable)
+        );
+    }
+
+    #[test]
+    fn a_live_relay_gives_the_document_or_pending() {
+        assert!(
+            matches!(relay_rows(&feed(true, true, true)), Some(RelayRows::Rows(n, _)) if n[0].iface == "bond0")
+        );
+        assert_eq!(
+            relay_rows(&feed(true, true, false)),
+            Some(RelayRows::Pending)
+        );
+    }
+
+    #[test]
+    fn the_document_is_the_old_hosts_schema() {
+        relay_feed_document(&serde_json::json!({
+            "updated_at": 1,
+            "net": [{"iface":"wt0","rx_bps":5000.0,"tx_bps":6000.0,"state":"down"}],
+            "pools": [{"name":"solid","health":"ONLINE","used_pct":86.8,"read_bps":1.0,"write_bps":2.0,"util_pct":12.0}]
+        }));
+        let doc = RELAY.lock().unwrap().doc.take().unwrap();
+        assert_eq!(doc.0[0].state, "down");
+        assert_eq!(doc.0[0].speed_bps, None);
+        assert_eq!(doc.1[0].temp_c, None);
+        assert_eq!(doc.1[0].used_pct, Some(86.8));
     }
 }

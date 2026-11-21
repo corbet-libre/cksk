@@ -55,6 +55,8 @@ Socket: the config file's `socket_path`, else `CLCK_SOCKET`, else
 fallback): `gatus_url`, `socket_path`, `size` (`"1920x1080"`), optional `host_feed`
 (path to the host collector JSON with link rates and pool aggregates the kiosk cannot
 see itself; missing/stale reads as pending rows; see `contrib/host-collector/` for the
-privileged feed script). Then `GATUS_URL` / `CLCK_SOCKET`, then built-in defaults.
+privileged feed script). With a relay (`ws(s)://` `gatus_url`) the relay is the only source: the box publishes
+the same document as the retained `internal/srv/_system` (published only on change), liveness is the relay's `_online`,
+and a lost relay reads "observability unreachable" instead of the last numbers; `host_feed` is then ignored. Then `GATUS_URL` / `CLCK_SOCKET`, then built-in defaults.
 
 License: LGPL-3.0-only WITH LGPL-3.0-linking-exception, see `LICENSE.md`.
