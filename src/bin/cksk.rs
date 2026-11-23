@@ -49,6 +49,10 @@ const MAX_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 // is retried at the capped pace, never in a tight loop.
 const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
+// A write that does not finish in this long means the display stopped taking frames (clck drops an image that is not complete
+// within ITS deadline, 10 s, src/socket.rs FRAME_DEADLINE): give the connection up and reconnect. 2026-11-23 the kiosk went
+// dark for 39 min: under memory pressure a frame missed clck's deadline, clck closed, and cksk never got back to its socket.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Default, Deserialize)]
 struct FileConfig {
@@ -300,7 +304,14 @@ fn main() {
 /// Connect-stream-reconnect forever. A disconnect (clck restarted, the socket vanished, the lock
 /// that published it ended) is not fatal -- it just goes back to the top of this loop with backoff.
 fn run_client(socket_path: &std::path::Path, show: &Show, size: (u32, u32)) {
-    run_client_with(socket_path, show, size, std::thread::sleep, |_, _| false);
+    run_client_with(
+        socket_path,
+        show,
+        size,
+        WRITE_TIMEOUT,
+        std::thread::sleep,
+        |_, _| false,
+    );
 }
 
 /// The production client never stops. The two injected callbacks make the reconnect state machine
@@ -310,6 +321,7 @@ fn run_client_with<S, F>(
     socket_path: &std::path::Path,
     show: &Show,
     size: (u32, u32),
+    write_timeout: Duration,
     mut sleep: S,
     mut stop_after: F,
 ) where
@@ -321,7 +333,7 @@ fn run_client_with<S, F>(
     let mut failures = FailureLog::default();
     loop {
         let connected = Instant::now();
-        let reason = match connect_and_stream(socket_path, show, size) {
+        let reason = match connect_and_stream(socket_path, show, size, write_timeout) {
             Ok(()) => {
                 failures.reset(); // the connect succeeded; the next failure is news again
                 eprintln!("cksk: disconnected from clck; reconnecting");
@@ -380,8 +392,10 @@ fn connect_and_stream(
     socket_path: &std::path::Path,
     show: &Show,
     (width, height): (u32, u32),
+    write_timeout: Duration,
 ) -> std::io::Result<()> {
     let mut stream = UnixStream::connect(socket_path)?;
+    stream.set_write_timeout(Some(write_timeout))?;
     eprintln!("cksk: connected; streaming {width}x{height}");
     // the relay feed is held only while a display is attached (and a minute after it goes)
     struct Attached;
@@ -521,6 +535,7 @@ mod tests {
             &socket_path,
             &show,
             (64, 32),
+            WRITE_TIMEOUT,
             |duration| {
                 sleeps.push(duration);
                 // clck comes up during the first backoff.
@@ -568,6 +583,106 @@ mod tests {
         assert_eq!(sleeps, vec![INITIAL_BACKOFF]);
 
         fs::remove_dir_all(test_dir).unwrap();
+    }
+
+    fn test_dir(tag: &str) -> std::path::PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cksk-{tag}-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("gatus.json"), b"[]").unwrap();
+        dir
+    }
+
+    /// clck drops an image it cannot take in time and closes the socket mid-stream (2026-11-23, the kiosk dark for 39 min):
+    /// cksk must reconnect on its own and start the new connection with a complete image.
+    #[test]
+    fn a_display_that_closes_mid_image_is_reconnected_and_gets_a_complete_image() {
+        let dir = test_dir("midclose");
+        let socket_path = dir.join("clck.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = thread::spawn(move || {
+            // the first connection: a few bytes of the image, then gone
+            let (mut first, _) = listener.accept().unwrap();
+            let mut head = [0u8; 16];
+            first.read_exact(&mut head).unwrap();
+            assert_eq!(&head[..3], b"P7\n");
+            drop(first);
+            // the reconnect: a whole image from its first byte
+            let (second, _) = listener.accept().unwrap();
+            second
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(second.try_clone().unwrap());
+            let (fields, _) = read_image(&mut reader);
+            assert!(fields.contains(&("WIDTH".to_string(), "64".to_string())));
+            second.shutdown(Shutdown::Both).unwrap();
+        });
+        let show = Show::new(dir.join("gatus.json").to_string_lossy().into_owned());
+        let mut retries = Vec::new();
+        run_client_with(
+            &socket_path,
+            &show,
+            (64, 32),
+            WRITE_TIMEOUT,
+            |_| {},
+            |attempt, reason| {
+                retries.push(reason);
+                attempt >= 2
+            },
+        );
+        server.join().unwrap();
+        assert_eq!(
+            retries,
+            vec![RetryReason::Disconnected, RetryReason::Disconnected]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A display that stops reading but keeps the socket open must not hold cksk forever: the write times out, cksk gives the
+    /// connection up and reconnects.
+    #[test]
+    fn a_display_that_stops_reading_times_out_the_write_and_is_reconnected() {
+        let dir = test_dir("stalled");
+        let socket_path = dir.join("clck.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = thread::spawn(move || {
+            // the first connection is held open and never read: a 1024x1024 image (4 MiB) cannot fit the socket buffer
+            let (stalled, _) = listener.accept().unwrap();
+            let (second, _) = listener.accept().unwrap();
+            second
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut reader = BufReader::new(second.try_clone().unwrap());
+            let (fields, _) = read_image(&mut reader);
+            assert!(fields.contains(&("WIDTH".to_string(), "1024".to_string())));
+            second.shutdown(Shutdown::Both).unwrap();
+            drop(stalled);
+        });
+        let show = Show::new(dir.join("gatus.json").to_string_lossy().into_owned());
+        let started = Instant::now();
+        let mut retries = Vec::new();
+        run_client_with(
+            &socket_path,
+            &show,
+            (1024, 1024),
+            Duration::from_millis(500),
+            |_| {},
+            |attempt, reason| {
+                retries.push(reason);
+                attempt >= 2
+            },
+        );
+        server.join().unwrap();
+        assert_eq!(
+            retries[0],
+            RetryReason::Disconnected,
+            "the stalled write gives the connection up"
+        );
+        assert!(started.elapsed() < Duration::from_secs(30));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// The writing half of the round trip: for this 3x2 board the writer emits exactly
