@@ -281,6 +281,8 @@ fn main() {
 
     let resolved = resolve_config();
     let (w, h) = resolved.size;
+    // No display yet: the relay connection waits for the socket (cksk::relay, ATTACHED).
+    cksk::relay::set_display_attached(false);
     eprintln!(
         "cksk: gatus_url={} socket={} size={w}x{h}",
         resolved.gatus_url,
@@ -381,6 +383,15 @@ fn connect_and_stream(
 ) -> std::io::Result<()> {
     let mut stream = UnixStream::connect(socket_path)?;
     eprintln!("cksk: connected; streaming {width}x{height}");
+    // the relay feed is held only while a display is attached (and a minute after it goes)
+    struct Attached;
+    impl Drop for Attached {
+        fn drop(&mut self) {
+            cksk::relay::set_display_attached(false);
+        }
+    }
+    cksk::relay::set_display_attached(true);
+    let _attached = Attached;
 
     let mut last_version = None::<u64>;
     let mut last_sent = Instant::now() - MAX_FRAME_INTERVAL; // send the first frame immediately

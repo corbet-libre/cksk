@@ -57,6 +57,8 @@ fallback): `gatus_url`, `socket_path`, `size` (`"1920x1080"`), optional `host_fe
 see itself; missing/stale reads as pending rows; see `contrib/host-collector/` for the
 privileged feed script). With a relay (`ws(s)://` `gatus_url`) the relay is the only source: the box publishes
 the same document as the retained `internal/srv/_system` (published only on change), liveness is the relay's `_online`,
-and a lost relay reads "observability unreachable" instead of the last numbers; `host_feed` is then ignored. Then `GATUS_URL` / `CLCK_SOCKET`, then built-in defaults.
+and a lost relay reads "observability unreachable" instead of the last numbers; `host_feed` is then ignored. The relay connection is held only while a display is attached
+(and for a minute after it goes): a feed whose display does not exist, such as the idle-lock screen while the seat is unlocked,
+holds no relay connection. Then `GATUS_URL` / `CLCK_SOCKET`, then built-in defaults.
 
 License: LGPL-3.0-only WITH LGPL-3.0-linking-exception, see `LICENSE.md`.

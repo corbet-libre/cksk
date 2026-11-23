@@ -7,7 +7,7 @@
 //! loses its result, so a board can show unknown or stale but never old green.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,20 @@ use rumqttc::Transport;
 use serde_json::Value;
 
 use crate::model::{Endpoint, GResult};
+
+/// Whether a display is attached (the socket client sets it). The relay connection is held only while one is, plus a grace of
+/// `DETACH_GRACE` for a display that restarts: a feed whose display does not exist (the idle-lock screen while the seat is
+/// unlocked) holds no relay connection at all. Defaults to attached, so the one-shot renders (`--dump*`) read the relay at once.
+static ATTACHED: AtomicBool = AtomicBool::new(true);
+const DETACH_GRACE: Duration = Duration::from_secs(60);
+
+pub fn set_display_attached(on: bool) {
+    ATTACHED.store(on, Ordering::Relaxed);
+}
+
+fn display_attached() -> bool {
+    ATTACHED.load(Ordering::Relaxed)
+}
 
 /// Where the relay's broker is, and who may read the internal tree.
 #[derive(Clone, Debug)]
@@ -103,6 +117,16 @@ pub fn spawn(cfg: RelayConfig, shared: Arc<Shared>) {
 }
 
 async fn run(cfg: RelayConfig, shared: Arc<Shared>) {
+    loop {
+        while !display_attached() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        session(&cfg, &shared).await;
+    }
+}
+
+/// One relay connection, held while a display is attached; returns after `DETACH_GRACE` without one.
+async fn session(cfg: &RelayConfig, shared: &Arc<Shared>) {
     let mut opts = MqttOptions::new(format!("cksk-{}", std::process::id()), &cfg.url, 443);
     opts.set_keep_alive(Duration::from_secs(30));
     if cfg.url.starts_with("wss://") {
@@ -117,6 +141,7 @@ async fn run(cfg: RelayConfig, shared: Arc<Shared>) {
     let mut st = State::default();
     let mut last_err = String::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut detached_since: Option<Instant> = None;
     loop {
         tokio::select! {
             ev = eventloop.poll() => match ev {
@@ -128,8 +153,8 @@ async fn run(cfg: RelayConfig, shared: Arc<Shared>) {
                 }
                 Ok(Event::Incoming(Incoming::Publish(p))) => {
                     let topic = String::from_utf8_lossy(&p.topic).into_owned();
-                    handle(&mut st, &shared, &topic, &p.payload);
-                    publish(&st, &shared);
+                    handle(&mut st, shared, &topic, &p.payload);
+                    publish(&st, shared);
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -140,15 +165,25 @@ async fn run(cfg: RelayConfig, shared: Arc<Shared>) {
                         eprintln!("cksk: relay: {msg}");
                         last_err = msg;
                     }
-                    publish(&st, &shared);
+                    publish(&st, shared);
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             },
             _ = tick.tick() => {
+                if display_attached() {
+                    detached_since = None;
+                } else if detached_since.get_or_insert_with(Instant::now).elapsed() >= DETACH_GRACE {
+                    let _ = client.disconnect().await;
+                    st.connected = false;
+                    st.online = None;
+                    publish(&st, shared);
+                    eprintln!("cksk: no display for {} s: relay connection closed until one attaches", DETACH_GRACE.as_secs());
+                    return;
+                }
                 // Liveness can lapse with no message at all.
                 let was = shared.data.lock().unwrap().iter().any(|e| !e.results.is_empty());
                 if was && !st.live() {
-                    publish(&st, &shared);
+                    publish(&st, shared);
                 }
             }
         }
